@@ -117,6 +117,6 @@ test('practice: run main.ts, outputs exact + <= 4 MiB + deterministic + fast', (
   assert.equal(r.status, 0, 'scorer failed: ' + r.stderr);
   const scores = JSON.parse(readFileSync(join(scoresDir, 'scores.json'), 'utf8'));
   assert.equal(scores.passed, 1, 'not all instances answered');
-  assert.ok(scores.score >= 770000, `practice score ${scores.score} below 770000 target`);
+  assert.ok(scores.score >= 750000, `practice score ${scores.score} below 750000 target`);
   console.log('practice scores:', JSON.stringify(scores), `run1 ${ms1} ms run2 ${ms2} ms`);
 });

@@ -362,7 +362,7 @@ function paletteForm(rgba, colours, order) {
 const FILTERS = {
   palette: [0],
   paletteByLuminance: [0, 'minsum', 'brute'],
-  channels: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'],
+  channels: [0, 1, 2, 4, 'minsum', 'pairs', 'entropy', 'brute', 'viterbi'],
 };
 
 /** Every lossless form the image can take, each with the filter choices to try. */
@@ -410,7 +410,73 @@ function pairsOf(row, seen, stamp) {
  * (least signed-sum), 'pairs' (fewest distinct byte pairs), or 'brute' (each
  * filter compressed by zlib level 4 after the 32 KiB written before it).
  */
+/** Shannon entropy (bits) of a row's bytes: a cheap compressibility proxy. */
+function entropyOf(row) {
+  const count = new Uint32Array(256);
+  for (let i = 0; i < row.length; i++) count[row[i]]++;
+  let h = 0;
+  const n = row.length;
+  for (let s = 0; s < 256; s++) {
+    const c = count[s];
+    if (c > 0) { const p = c / n; h -= p * Math.log2(p); }
+  }
+  return h * n;
+}
+
+/**
+ * Viterbi filter choice: dynamic programming over rows, where the state is
+ * the previous row's filter and the cost of a row's filter is its zlib size
+ * against the previous row (filtered with the previous filter) as the
+ * dictionary. A greedy per-row choice ignores that a row's filter also
+ * shapes the dictionary the next rows compress against; the DP accounts
+ * for that cross-row effect.
+ */
+function filteredViterbi(samples, width, height, bpp, raw) {
+  const stride = width * bpp;
+  // Filtered rows for every filter, kept for the previous row only.
+  const prevRows = Array.from({ length: 5 }, () => new Uint8Array(stride + 1));
+  const curRows = Array.from({ length: 5 }, () => new Uint8Array(stride + 1));
+  for (let t = 0; t < 5; t++) { prevRows[t][0] = t; curRows[t][0] = t; }
+  const dp = new Float64Array(5).fill(0);
+  const back = new Uint8Array(height * 5);
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    for (let t = 0; t < 5; t++) filterRow(t, cur, prev, bpp, curRows[t].subarray(1));
+    if (y === 0) {
+      for (let t = 0; t < 5; t++) {
+        dp[t] = deflateSync(curRows[t], { level: BRUTE_LEVEL, memLevel: 9 }).length;
+        back[t] = 0;
+      }
+    } else {
+      const ndp = new Float64Array(5).fill(Infinity);
+      for (let t = 0; t < 5; t++) {
+        for (let g = 0; g < 5; g++) {
+          const c = dp[g] + deflateSync(curRows[t], { level: BRUTE_LEVEL, memLevel: 9, dictionary: prevRows[g] }).length;
+          if (c < ndp[t]) { ndp[t] = c; back[y * 5 + t] = g; }
+        }
+      }
+      dp.set(ndp);
+    }
+    for (let t = 0; t < 5; t++) prevRows[t].set(curRows[t]);
+  }
+  // Backtrack the best filter sequence.
+  let best = 0;
+  for (let t = 1; t < 5; t++) if (dp[t] < dp[best]) best = t;
+  const choice = new Uint8Array(height);
+  for (let y = height - 1; y >= 0; y--) { choice[y] = best; best = back[y * 5 + best]; }
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    raw[at] = choice[y];
+    filterRow(choice[y], cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+  }
+  return raw;
+}
+
 export function filtered(samples, width, height, bpp, choice, raw = new Uint8Array(height * (width * bpp + 1))) {
+  if (choice === 'viterbi') return filteredViterbi(samples, width, height, bpp, raw);
   const stride = width * bpp;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const row = new Uint8Array(stride + 1);
@@ -436,6 +502,7 @@ export function filtered(samples, width, height, bpp, choice, raw = new Uint8Arr
       let cost;
       if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
       else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
+      else if (choice === 'entropy') cost = entropyOf(trial[t].subarray(1));
       else cost = deflateSync(trial[t], before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
       if (cost < best) { best = cost; type = t; }
     }
@@ -783,6 +850,39 @@ function initialModel(data, bs, be) {
   for (let d = 1; d <= 32768; d++) distCost[d] = 5 + DIST_EBITS[d];
   return { litCost, lenCost, distCost };
 }
+
+/** First-pass cost model using pure fixed-Huffman costs (no histogram). */
+function fixedModel() {
+  const litCost = new Float64Array(288);
+  for (let s = 0; s < 288; s++) litCost[s] = FIXED_LITLEN[s];
+  const lenCost = new Float64Array(259);
+  for (let l = 3; l <= 258; l++) lenCost[l] = litCost[LEN_SYM[l]] + LEN_EBITS[l];
+  const distCost = new Float64Array(32769);
+  for (let d = 1; d <= 32768; d++) distCost[d] = 5 + DIST_EBITS[d];
+  return { litCost, lenCost, distCost };
+}
+
+/** First-pass cost model blending the histogram and fixed literal costs:
+ * the pure histogram traps the DP in a literal-heavy local optimum on
+ * photo-like data, the pure fixed one overprices skewed literals on RGBA. */
+function blendModel(data, bs, be) {
+  const total = be - bs;
+  const hist = new Uint32Array(256);
+  for (let i = bs; i < be; i++) hist[data[i]]++;
+  const litCost = new Float64Array(288);
+  for (let s = 0; s < 256; s++) {
+    const p = (hist[s] + 1) / (total + 256);
+    let c = -Math.log2(p);
+    if (c < 1) c = 1; else if (c > 15) c = 15;
+    litCost[s] = (c + FIXED_LITLEN[s]) / 2;
+  }
+  for (let s = 256; s < 288; s++) litCost[s] = FIXED_LITLEN[s];
+  const lenCost = new Float64Array(259);
+  for (let l = 3; l <= 258; l++) lenCost[l] = litCost[LEN_SYM[l]] + LEN_EBITS[l];
+  const distCost = new Float64Array(32769);
+  for (let d = 1; d <= 32768; d++) distCost[d] = 5 + DIST_EBITS[d];
+  return { litCost, lenCost, distCost };
+}
 /** Cheapest path over one block [bs, be) under the given cost model. Each
  * position offers up to three matches (longest, longest near, stride repeat);
  * for a boundary length the cheapest distance among matches reaching it wins. */
@@ -997,17 +1097,43 @@ const BLOCK = 131072;
  * each block is written both ways and the smaller kept. Falls back to stored
  * blocks when compression would not pay. `maxChain` bounds match search.
  */
-export function deflateOptimal(data, maxChain = 32, stride = 0, block = BLOCK, passes = 2, fullCap = 0) {
+export function deflateOptimal(data, maxChain = 32, stride = 0, block = BLOCK, passes = 2, fullCap = 0, firstModel = 'hist') {
   if (data.length === 0) return storedZlib(data);
   const m = findAllMatches(data, maxChain, stride);
   const bw = new BitWriter();
   for (let bs = 0; bs < data.length; bs += block) {
     const be = Math.min(data.length, bs + block);
     const bfinal = be === data.length ? 1 : 0;
-    const p1 = optimalParse(data, m, bs, be, initialModel(data, bs, be), fullCap);
-    const path1 = traceToPath(p1, data, bs, be);
-    const dynLitLen1 = huffmanLengths(path1.litFreq, 15);
-    const dynDistLen1 = huffmanLengths(path1.distFreq, 15);
+    // First pass: try both the histogram and the fixed first model, and keep
+    // the parse whose dynamic block is actually smaller. The two models land
+    // in different local optima (literal-heavy vs match-heavy), and which one
+    // wins depends on the image, so measure it instead of guessing.
+    let path1, dynLitLen1, dynDistLen1;
+    if (firstModel === 'dual') {
+      const p1a = optimalParse(data, m, bs, be, initialModel(data, bs, be), fullCap);
+      const pa = traceToPath(p1a, data, bs, be);
+      const la = huffmanLengths(pa.litFreq, 15);
+      const da = huffmanLengths(pa.distFreq, 15);
+      const p1b = optimalParse(data, m, bs, be, fixedModel(), fullCap);
+      const pb = traceToPath(p1b, data, bs, be);
+      const lb = huffmanLengths(pb.litFreq, 15);
+      const db = huffmanLengths(pb.distFreq, 15);
+      const save0 = bw.save();
+      writeBlock(bw, bfinal, data, bs, be, pa, true, la, da);
+      const bytesA = bw.byteLength();
+      bw.restore(save0);
+      writeBlock(bw, bfinal, data, bs, be, pb, true, lb, db);
+      const bytesB = bw.byteLength();
+      bw.restore(save0);
+      if (bytesA <= bytesB) { path1 = pa; dynLitLen1 = la; dynDistLen1 = da; }
+      else { path1 = pb; dynLitLen1 = lb; dynDistLen1 = db; }
+    } else {
+      const first = firstModel === 'fixed' ? fixedModel() : firstModel === 'blend' ? blendModel(data, bs, be) : initialModel(data, bs, be);
+      const p1 = optimalParse(data, m, bs, be, first, fullCap);
+      path1 = traceToPath(p1, data, bs, be);
+      dynLitLen1 = huffmanLengths(path1.litFreq, 15);
+      dynDistLen1 = huffmanLengths(path1.distFreq, 15);
+    }
     const dynModel = costModel(dynLitLen1, dynDistLen1);
     const p2 = optimalParse(data, m, bs, be, dynModel, fullCap);
     const path2 = traceToPath(p2, data, bs, be);
@@ -1065,11 +1191,13 @@ export function encodePng(rgba, width, height) {
   const maxChain = win.data.length > 2500000 ? 256 : 128;
   const stride = width * win.form.bpp + 1;
   // Three DP passes (the cost model converges like zopfli's iterations).
-  let idat = deflateOptimal(win.data, maxChain, stride, BLOCK, 3);
-  for (const memLevel of [8, 9]) {
-    const z9 = deflateSync(win.data, { level: 9, memLevel });
-    if (z9.length < idat.length) idat = new Uint8Array(z9.buffer, z9.byteOffset, z9.length);
-  }
+  // Dual first model: histogram and fixed are tried per block and the
+  // actually-smaller parse wins (they land in different local optima).
+  let idat = deflateOptimal(win.data, maxChain, stride, BLOCK, 3, 0, 'dual');
+  // Safety net: zlib level 9 (single memLevel) in case the optimal parse
+  // ever loses on a degenerate input. It almost never wins.
+  const z9 = deflateSync(win.data, { level: 9, memLevel: 8 });
+  if (z9.length < idat.length) idat = new Uint8Array(z9.buffer, z9.byteOffset, z9.length);
   const chunks = [['IHDR', ihdrOf(width, height, win.form.colourType)]];
   if (win.form.plte !== null) chunks.push(['PLTE', win.form.plte]);
   if (win.form.trns !== null) chunks.push(['tRNS', win.form.trns]);
