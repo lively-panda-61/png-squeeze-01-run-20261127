@@ -708,11 +708,13 @@ const hash3 = (d, i) => (((d[i] << 10) ^ (d[i + 1] << 5) ^ d[i + 2]) & HASH_MASK
  * run length of identical bytes starting at each position.
  */
 /**
- * Walk one hash chain from `node`, tracking the longest match and the longest
- * near match (distance <= 64, cheap in the DP). Returns
- * [bestLen, bestDist, nearLen, nearDist].
+ * Walk one hash chain from `node`, tracking the longest match, the longest
+ * near match (distance <= 64, cheap in the DP) and, when `trackMid` is set,
+ * the longest mid match (65 <= distance <= 2048: a repeat a few rows up at
+ * an arbitrary offset, which neither the near slot nor the stride slot
+ * reaches). Returns [bestLen, bestDist, nearLen, nearDist, midLen, midDist].
  */
-function walkChain(data, p, maxLen, node, prevArr, budget, bestLen, bestDist, nearLen, nearDist) {
+function walkChain(data, p, maxLen, node, prevArr, budget, bestLen, bestDist, nearLen, nearDist, midLen, midDist, trackMid) {
   const n = data.length;
   let chain = 0;
   while (node >= 0 && chain < budget) {
@@ -721,7 +723,8 @@ function walkChain(data, p, maxLen, node, prevArr, budget, bestLen, bestDist, ne
     chain++;
     const canBeatLongest = bestLen < maxLen && data[node + bestLen] === data[p + bestLen];
     const canBeatNear = dist <= 64 && nearLen < maxLen && data[node + nearLen] === data[p + nearLen];
-    if (canBeatLongest || canBeatNear) {
+    const canBeatMid = trackMid && dist > 64 && dist <= 2048 && midLen < maxLen && data[node + midLen] === data[p + midLen];
+    if (canBeatLongest || canBeatNear || canBeatMid) {
       if (data[node] === data[p] && data[node + 1] === data[p + 1] && data[node + 2] === data[p + 2]) {
         let len = 3;
         const lim = Math.min(maxLen, n - p);
@@ -731,23 +734,32 @@ function walkChain(data, p, maxLen, node, prevArr, budget, bestLen, bestDist, ne
           if (len >= maxLen) break;
         }
         if (dist <= 64 && len > nearLen) { nearLen = len; nearDist = dist; }
+        if (trackMid && dist > 64 && dist <= 2048 && len > midLen) { midLen = len; midDist = dist; }
       }
     }
     node = prevArr[node];
   }
-  return [bestLen, bestDist, nearLen, nearDist];
+  return [bestLen, bestDist, nearLen, nearDist, midLen, midDist];
 }
 
 export function findAllMatches(data, maxChain, stride = 0) {
   const n = data.length;
-  // Three match slots per position: 0 = longest, 1 = longest near (dist <= 64),
-  // 2 = aligned row repeat (stride multiple). A slot holds len 0 when unused.
+  // The mid slot pays only on small (palette/grey) data: there it is cheap
+  // and wins up to ~4 points per instance, while on big RGBA data it costs
+  // seconds of chain walking for under 2 points total, so it is tracked
+  // only below the same 2.5 MB size threshold the chain depth uses.
+  const trackMid = n <= 2500000;
+  // Four match slots per position: 0 = longest, 1 = longest near (dist <= 64),
+  // 2 = aligned row repeat (stride multiple), 3 = longest mid (65 <= dist <= 2048).
+  // A slot holds len 0 when unused.
   const mLen = new Uint16Array(n);
   const mDist = new Uint32Array(n);
   const mLen2 = new Uint16Array(n);
   const mDist2 = new Uint32Array(n);
   const mLen3 = new Uint16Array(n);
   const mDist3 = new Uint32Array(n);
+  const mLen4 = new Uint16Array(n);
+  const mDist4 = new Uint32Array(n);
   const runLen = new Uint32Array(n);
   if (n > 0) {
     runLen[n - 1] = 1;
@@ -763,7 +775,7 @@ export function findAllMatches(data, maxChain, stride = 0) {
   for (let p = 0; p < n; p++) {
     const maxLen = Math.min(258, n - p);
     if (maxLen >= 3) {
-      let bestLen = 0, bestDist = 0, nearLen = 0, nearDist = 0, strideLen = 0, strideDist = 0;
+      let bestLen = 0, bestDist = 0, nearLen = 0, nearDist = 0, midLen = 0, midDist = 0, strideLen = 0, strideDist = 0;
       // A dist-1 run match at p copies data[p-1] first, so it is only valid
       // when data[p] === data[p-1], and its length is one less than the run
       // starting at p-1 (it must cover data[p-1 .. p+L-2] == data[p .. p+L-1]).
@@ -777,10 +789,11 @@ export function findAllMatches(data, maxChain, stride = 0) {
         const h = hash3(data, p);
         // Phase 1: the most recent positions (immediate repeats, short-run interiors).
         const first = maxChain < 8 ? maxChain : 8;
-        [bestLen, bestDist, nearLen, nearDist] = walkChain(data, p, maxLen, head[h], prev, first, bestLen, bestDist, nearLen, nearDist);
+        [bestLen, bestDist, nearLen, nearDist, midLen, midDist] = walkChain(data, p, maxLen, head[h], prev, first, bestLen, bestDist, nearLen, nearDist, midLen, midDist, trackMid);
         // Phase 2: run starts only (far-back repeats without the run flood).
-        if ((bestLen < maxLen || nearLen < maxLen) && maxChain > first) {
-          [bestLen, bestDist, nearLen, nearDist] = walkChain(data, p, maxLen, headS[h], prevS, maxChain - first, bestLen, bestDist, nearLen, nearDist);
+        // The mid slot only keeps Phase 2 alive when it is actually tracked.
+        if ((bestLen < maxLen || nearLen < maxLen || (trackMid && midLen < maxLen)) && maxChain > first) {
+          [bestLen, bestDist, nearLen, nearDist, midLen, midDist] = walkChain(data, p, maxLen, headS[h], prevS, maxChain - first, bestLen, bestDist, nearLen, nearDist, midLen, midDist, trackMid);
         }
         // Phase 3: aligned repeats one row (or more) above. Filtered rows all
         // share one stride, so a repeat of the row above sits at a multiple
@@ -806,6 +819,7 @@ export function findAllMatches(data, maxChain, stride = 0) {
       if (bestLen >= 3) { mLen[p] = bestLen; mDist[p] = bestDist; }
       if (nearLen >= 3 && !(nearLen === bestLen && nearDist === bestDist)) { mLen2[p] = nearLen; mDist2[p] = nearDist; }
       if (strideLen >= 3 && !(strideLen === bestLen && strideDist === bestDist) && !(strideLen === nearLen && strideDist === nearDist)) { mLen3[p] = strideLen; mDist3[p] = strideDist; }
+      if (midLen >= 3 && !(midLen === bestLen && midDist === bestDist) && !(midLen === nearLen && midDist === nearDist) && !(midLen === strideLen && midDist === strideDist)) { mLen4[p] = midLen; mDist4[p] = midDist; }
     }
     if (p + 2 < n) {
       const h = hash3(data, p);
@@ -814,7 +828,7 @@ export function findAllMatches(data, maxChain, stride = 0) {
       if (p === 0 || data[p - 1] !== data[p]) { prevS[p] = headS[h]; headS[h] = p; }
     }
   }
-  return { mLen, mDist, mLen2, mDist2, mLen3, mDist3 };
+  return { mLen, mDist, mLen2, mDist2, mLen3, mDist3, mLen4, mDist4 };
 }
 
 // ---- Optimal parse (DP) -------------------------------------------------------
@@ -884,8 +898,9 @@ function blendModel(data, bs, be) {
   return { litCost, lenCost, distCost };
 }
 /** Cheapest path over one block [bs, be) under the given cost model. Each
- * position offers up to three matches (longest, longest near, stride repeat);
- * for a boundary length the cheapest distance among matches reaching it wins. */
+ * position offers up to four matches (longest, longest near, stride repeat,
+ * longest mid); for a boundary length the cheapest distance among matches
+ * reaching it wins. */
 function optimalParse(data, m, bs, be, model, fullCap = 0) {
   const n = be - bs;
   const costs = new Float64Array(n + 1);
@@ -894,7 +909,7 @@ function optimalParse(data, m, bs, be, model, fullCap = 0) {
   const lens = new Uint16Array(n + 1);
   const dists = new Uint32Array(n + 1);
   const { litCost, lenCost, distCost } = model;
-  const { mLen, mDist, mLen2, mDist2, mLen3, mDist3 } = m;
+  const { mLen, mDist, mLen2, mDist2, mLen3, mDist3, mLen4, mDist4 } = m;
   for (let i = 0; i < n; i++) {
     const ci = costs[i];
     if (ci === Infinity) continue;
@@ -904,10 +919,12 @@ function optimalParse(data, m, bs, be, model, fullCap = 0) {
     const l0 = mLen[p], d0 = mDist[p];
     const l1 = mLen2[p], d1 = mDist2[p];
     const l2 = mLen3[p], d2 = mDist3[p];
+    const l3 = mLen4[p], d3 = mDist4[p];
     const maxL0 = l0 < be - p ? l0 : be - p;
     const maxL1 = l1 < be - p ? l1 : be - p;
     const maxL2 = l2 < be - p ? l2 : be - p;
-    const maxL = Math.max(maxL0, maxL1, maxL2);
+    const maxL3 = l3 < be - p ? l3 : be - p;
+    const maxL = Math.max(maxL0, maxL1, maxL2, maxL3);
     if (maxL < 3) continue;
     for (let k = 0; k < BOUND.length; k++) {
       const b = BOUND[k];
@@ -916,6 +933,7 @@ function optimalParse(data, m, bs, be, model, fullCap = 0) {
       if (l0 >= b) { const c = distCost[d0]; if (c < bd) { bd = c; bdist = d0; } }
       if (l1 >= b) { const c = distCost[d1]; if (c < bd) { bd = c; bdist = d1; } }
       if (l2 >= b) { const c = distCost[d2]; if (c < bd) { bd = c; bdist = d2; } }
+      if (l3 >= b) { const c = distCost[d3]; if (c < bd) { bd = c; bdist = d3; } }
       if (bd < Infinity) {
         const c = ci + bd + lenCost[b];
         if (c < costs[i + b]) { costs[i + b] = c; lens[i + b] = b; dists[i + b] = bdist; }
@@ -932,6 +950,7 @@ function optimalParse(data, m, bs, be, model, fullCap = 0) {
         if (l0 >= l) { const c = distCost[d0]; if (c < bd) { bd = c; bdist = d0; } }
         if (l1 >= l) { const c = distCost[d1]; if (c < bd) { bd = c; bdist = d1; } }
         if (l2 >= l) { const c = distCost[d2]; if (c < bd) { bd = c; bdist = d2; } }
+        if (l3 >= l) { const c = distCost[d3]; if (c < bd) { bd = c; bdist = d3; } }
         if (bd < Infinity) {
           const c = ci + bd + lenCost[l];
           if (c < costs[i + l]) { costs[i + l] = c; lens[i + l] = l; dists[i + l] = bdist; }
@@ -950,6 +969,10 @@ function optimalParse(data, m, bs, be, model, fullCap = 0) {
     if (maxL2 >= 3 && !BOUND_FLAG[maxL2]) {
       const c = ci + distCost[d2] + lenCost[maxL2];
       if (c < costs[i + maxL2]) { costs[i + maxL2] = c; lens[i + maxL2] = maxL2; dists[i + maxL2] = d2; }
+    }
+    if (maxL3 >= 3 && !BOUND_FLAG[maxL3]) {
+      const c = ci + distCost[d3] + lenCost[maxL3];
+      if (c < costs[i + maxL3]) { costs[i + maxL3] = c; lens[i + maxL3] = maxL3; dists[i + maxL3] = d3; }
     }
   }
   return { lens, dists };
@@ -1097,6 +1120,81 @@ const BLOCK = 131072;
  * each block is written both ways and the smaller kept. Falls back to stored
  * blocks when compression would not pay. `maxChain` bounds match search.
  */
+/** The best split point of one dynamic block, by estimated coded bits.
+ * Walks the winning parse once, snapshotting cumulative symbol frequencies
+ * at 7 grid points (symbol-aligned). For each candidate the two halves get
+ * their own Huffman tables; the split pays when the symbol distribution
+ * shifts inside the block (a photo region giving way to flat UI, say).
+ * Each half ends with its own end-of-block symbol. Returns null when no
+ * candidate beats the single block by a real margin. */
+function bestSplitPoint(data, bs, be, path, litLen, distLen) {
+  const n = be - bs;
+  if (n < 32768) return null;
+  const { plen, pdist, litFreq: fullLit, distFreq: fullDist } = path;
+  const GRID = 7;
+  const snaps = [];
+  let litF = new Uint32Array(288);
+  let distF = new Uint32Array(30);
+  let nextGrid = 1;
+  let i = 0;
+  while (i < n) {
+    const l = plen[i];
+    if (l === 0) { litF[data[bs + i]]++; i += 1; }
+    else { litF[LEN_SYM[l]]++; distF[DIST_SYM[pdist[i]]]++; i += l; }
+    while (nextGrid <= GRID && i >= (n * nextGrid) / (GRID + 1)) {
+      snaps.push({ at: i, lit: litF.slice(), dist: distF.slice() });
+      nextGrid++;
+    }
+  }
+  const codedBits = (lf, df, ll, dl) => {
+    let b = 0;
+    for (let s = 0; s < 288; s++) if (lf[s]) b += lf[s] * ll[s];
+    for (let s = 0; s < 30; s++) if (df[s]) b += df[s] * dl[s];
+    return b;
+  };
+  const singleBits = codedBits(fullLit, fullDist, litLen, distLen);
+  // A dynamic header runs roughly 400 bits; a split pays a second one.
+  const HEADER_EST = 400;
+  let best = null, bestGain = 64;
+  for (const s of snaps) {
+    const lit2 = new Uint32Array(288), dist2 = new Uint32Array(30);
+    for (let k = 0; k < 288; k++) lit2[k] = fullLit[k] - s.lit[k];
+    for (let k = 0; k < 30; k++) dist2[k] = fullDist[k] - s.dist[k];
+    // Each half ends with its own end-of-block symbol: the first half's
+    // snapshot never counted one, the second half inherits the block's.
+    const lit1 = s.lit.slice();
+    lit1[256] = 1;
+    const ll1 = huffmanLengths(lit1, 15), dl1 = huffmanLengths(s.dist, 15);
+    const ll2 = huffmanLengths(lit2, 15), dl2 = huffmanLengths(dist2, 15);
+    const bits = codedBits(lit1, s.dist, ll1, dl1) + codedBits(lit2, dist2, ll2, dl2) + HEADER_EST;
+    const gain = singleBits - bits;
+    if (gain > bestGain) { bestGain = gain; best = { at: s.at, ll1, dl1, ll2, dl2 }; }
+  }
+  return best;
+}
+
+/** Write one dynamic block, splitting it in two when a split is really
+ * smaller. The split is chosen by estimated bits and confirmed by actually
+ * writing both variants; the single block is kept unless the split wins. */
+function writeSplitOrSingle(bw, bfinal, data, bs, be, path, litLen, distLen) {
+  const split = bestSplitPoint(data, bs, be, path, litLen, distLen);
+  const save = bw.save();
+  writeBlock(bw, bfinal, data, bs, be, path, true, litLen, distLen);
+  const singleBytes = bw.byteLength();
+  if (!split) return singleBytes;
+  bw.restore(save);
+  const s = split.at;
+  const sub1 = { plen: path.plen.subarray(0, s), pdist: path.pdist.subarray(0, s) };
+  const sub2 = { plen: path.plen.subarray(s), pdist: path.pdist.subarray(s) };
+  writeBlock(bw, 0, data, bs, bs + s, sub1, true, split.ll1, split.dl1);
+  writeBlock(bw, bfinal, data, bs + s, be, sub2, true, split.ll2, split.dl2);
+  const splitBytes = bw.byteLength();
+  if (splitBytes < singleBytes) return splitBytes;
+  bw.restore(save);
+  writeBlock(bw, bfinal, data, bs, be, path, true, litLen, distLen);
+  return bw.byteLength();
+}
+
 export function deflateOptimal(data, maxChain = 32, stride = 0, block = BLOCK, passes = 2, fullCap = 0, firstModel = 'hist') {
   if (data.length === 0) return storedZlib(data);
   const m = findAllMatches(data, maxChain, stride);
@@ -1168,9 +1266,9 @@ export function deflateOptimal(data, maxChain = 32, stride = 0, block = BLOCK, p
     }
     bw.restore(save);
     if (best === 0) writeBlock(bw, bfinal, data, bs, be, path1, false, finLitLen, finDistLen);
-    else if (best === 1) writeBlock(bw, bfinal, data, bs, be, path1, true, dynLitLen1, dynDistLen1);
-    else if (best === 2) writeBlock(bw, bfinal, data, bs, be, path2, true, finLitLen, finDistLen);
-    else writeBlock(bw, bfinal, data, bs, be, path3, true, finLitLen3, finDistLen3);
+    else if (best === 1) writeSplitOrSingle(bw, bfinal, data, bs, be, path1, dynLitLen1, dynDistLen1);
+    else if (best === 2) writeSplitOrSingle(bw, bfinal, data, bs, be, path2, finLitLen, finDistLen);
+    else writeSplitOrSingle(bw, bfinal, data, bs, be, path3, finLitLen3, finDistLen3);
   }
   const stream = bw.finish();
   const out = new Uint8Array(stream.length + 6);
